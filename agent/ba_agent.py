@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,6 +27,116 @@ load_dotenv(
     override=os.environ.get("LOAD_DOTENV_OVERRIDE", "false").lower()
     in ("1", "true", "yes", "on")
 )
+
+# ---------------------------------------------------------------------------
+# Optional full HTTP request/response trace (gated by HTTP_DEBUG=1).
+#
+# openjiuwen 底层用 httpx.AsyncClient，创建时支持 event_hooks。我们在这里
+# 猴子补丁 httpx.AsyncClient.__init__，把 request / response 钩子注入进去，
+# 这样每一次 LLM 调用的 HTTP 细节都会打到日志里，方便排查连接问题。
+#
+# 设 HTTP_DEBUG=1 启用；不需要时删掉即可。
+# ---------------------------------------------------------------------------
+def _install_httpx_trace_hook() -> None:
+    """Wrap httpx.AsyncClient.__init__ to inject request/response event hooks."""
+    if os.environ.get("HTTP_DEBUG", "").lower() not in ("1", "true", "yes", "on"):
+        return
+
+    import httpx
+
+    _orig_init = httpx.AsyncClient.__init__
+    _trace_logger = logging.getLogger("httpx.trace")
+    _trace_logger.setLevel(logging.DEBUG)
+    # Ensure at least one handler is attached so debug output isn't lost.
+    if not _trace_logger.handlers:
+        _handler = logging.StreamHandler()
+        _handler.setFormatter(logging.Formatter(
+            "%(asctime)s [%(levelname)s] httpx.trace: %(message)s"
+        ))
+        _trace_logger.addHandler(_handler)
+    _trace_logger.propagate = False
+
+    _MAX_BODY_LOG = 2000  # truncate body logs to this many chars
+
+    def _sanitize_headers(headers: dict) -> dict:
+        out = {}
+        for k, v in headers.items():
+            lk = k.lower()
+            if lk in ("authorization", "x-api-key", "api-key"):
+                out[k] = "***REDACTED***"
+            else:
+                out[k] = v if isinstance(v, str) else str(v)[:120]
+        return out
+
+    def _truncate(body: Any) -> str:
+        if body is None:
+            return ""
+        text = body if isinstance(body, str) else str(body)
+        if len(text) <= _MAX_BODY_LOG:
+            return text
+        return text[:_MAX_BODY_LOG] + f"\n... (truncated, total {len(text)} chars)"
+
+    async def _on_request(request: "httpx.Request") -> None:
+        request._trace_start = time.monotonic()  # type: ignore[attr-defined]
+        _trace_logger.debug(
+            "\n>>> HTTP REQUEST >>>\n"
+            "method=%s url=%s\n"
+            "headers=%s\n"
+            "body=%s\n"
+            "<<<<<<<<<<<<<<<<<<<<",
+            request.method,
+            str(request.url),
+            json.dumps(_sanitize_headers(dict(request.headers)), ensure_ascii=False),
+            _truncate(request.content.decode("utf-8", errors="replace") if request.content else ""),
+        )
+
+    async def _on_response(response: "httpx.Response") -> None:
+        start = getattr(response.request, "_trace_start", None) or time.monotonic()
+        elapsed_ms = (time.monotonic() - start) * 1000
+        # Detect streaming responses (SSE / chunked transfer). For these we
+        # MUST NOT call aread() — it would fully consume the stream before the
+        # caller (openjiuwen's stream path) gets to iterate it.
+        is_stream = (
+            "text/event-stream" in str(response.headers.get("content-type", "")).lower()
+            or response.headers.get("transfer-encoding", "").lower() == "chunked"
+        )
+        body_text = ""
+        if is_stream:
+            body_text = "<streaming — body logged as chunks by caller>"
+        else:
+            try:
+                await response.aread()
+                body_text = response.content.decode("utf-8", errors="replace")
+            except Exception:
+                body_text = "<binary or undecodable>"
+        _trace_logger.debug(
+            "\n<<< HTTP RESPONSE <<<\n"
+            "status=%s reason=%s elapsed_ms=%.1f\n"
+            "headers=%s\n"
+            "body=%s\n"
+            ">>>>>>>>>>>>>>>>>>>>",
+            response.status_code,
+            response.reason_phrase,
+            elapsed_ms,
+            json.dumps(_sanitize_headers(dict(response.headers)), ensure_ascii=False),
+            _truncate(body_text),
+        )
+
+    def _patched_init(self: "httpx.AsyncClient", *args, **kwargs) -> None:
+        existing = kwargs.get("event_hooks") or {}
+        # Merge with existing hooks (openjiuwen may already inject a request hook).
+        merged: dict[str, list] = {
+            "request": list(existing.get("request", []) or []) + [_on_request],
+            "response": list(existing.get("response", []) or []) + [_on_response],
+        }
+        kwargs["event_hooks"] = merged
+        _orig_init(self, *args, **kwargs)
+
+    httpx.AsyncClient.__init__ = _patched_init  # type: ignore[assignment]
+    _trace_logger.info("HTTP trace hook installed on httpx.AsyncClient")
+
+
+_install_httpx_trace_hook()
 
 SYSTEM_PROMPT = (
     "You are the assistant of a corporate banking Business Analyst (BA). "
