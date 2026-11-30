@@ -90,19 +90,41 @@ def _install_httpx_trace_hook() -> None:
             _truncate(request.content.decode("utf-8", errors="replace") if request.content else ""),
         )
 
+    def _wrap_stream_logging(response: "httpx.Response") -> None:
+        """包装 aiter_bytes：每个 SSE chunk 流经时打印，不抢消费。
+
+        OpenAI SDK 经 response.aiter_bytes() 消费 SSE（openai/_streaming.py），
+        httpx 的 aiter_lines/aiter_text 也委托到 aiter_bytes，包装这一处即可
+        同时覆盖两类消费方，且不会重复打日志。
+        """
+        orig_aiter_bytes = response.aiter_bytes
+
+        async def _logging_aiter_bytes():
+            chunk_no = 0
+            async for chunk in orig_aiter_bytes():
+                chunk_no += 1
+                _trace_logger.debug(
+                    "\n<<< HTTP STREAM CHUNK #%d <<<\n%s\n>>>>>>>>>>>>>>>>>>>>",
+                    chunk_no,
+                    _truncate(chunk.decode("utf-8", errors="replace")),
+                )
+                yield chunk
+
+        response.aiter_bytes = _logging_aiter_bytes  # type: ignore[method-assign]
+
     async def _on_response(response: "httpx.Response") -> None:
         start = getattr(response.request, "_trace_start", None) or time.monotonic()
         elapsed_ms = (time.monotonic() - start) * 1000
-        # Detect streaming responses (SSE / chunked transfer). For these we
-        # MUST NOT call aread() — it would fully consume the stream before the
-        # caller (openjiuwen's stream path) gets to iterate it.
+        # 流式响应绝不能 aread()——会抢在消费方之前把流读完。改为包装
+        # aiter_bytes，让每个 chunk 在被消费时顺手打印。
         is_stream = (
             "text/event-stream" in str(response.headers.get("content-type", "")).lower()
             or response.headers.get("transfer-encoding", "").lower() == "chunked"
         )
         body_text = ""
         if is_stream:
-            body_text = "<streaming — body logged as chunks by caller>"
+            _wrap_stream_logging(response)
+            body_text = "<streaming — SSE chunks 逐条打印如下>"
         else:
             try:
                 await response.aread()
