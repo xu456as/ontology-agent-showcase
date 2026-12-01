@@ -198,10 +198,13 @@ def _install_httpx_trace_hook() -> None:
         return json.dumps(payload, ensure_ascii=False), changes
 
     def _maybe_patch_request_body(request: "httpx.Request") -> None:
-        """同步改写 request.content——仅对 chat/completions 请求生效。
+        """改写 chat/completions 请求的真实 body（不只是 request.content 属性）。
 
-        httpx.Request.content 在较新版本里是可写属性；这里用最保守的
-        `request._content =` 直接赋值底层 bytes，避免版本差异。
+        关键：httpx 的 transport 发送的是 ``request.stream``，不是 ``_content``
+        （``httpx/_transports/default.py`` 里 ``content=request.stream``）。
+        构造 Request 时 ``_content`` 已由 ``read()`` 填好，之后只改 ``_content``
+        不会重建 stream——那样改的只是 ``request.content`` 属性，真正上网线的
+        还是旧 body。因此必须同时替换 ``stream`` 和 ``Content-Length``。
         """
         if not _is_chat_completions(request.url):
             return
@@ -210,12 +213,21 @@ def _install_httpx_trace_hook() -> None:
             return
         body_str = raw.decode("utf-8", errors="replace")
         patched, changes = _patch_gemini_tool_compat(body_str)
-        if changes:
-            request._content = patched.encode("utf-8")  # type: ignore[attr-defined]
-            _trace_logger.info(
-                "GEMINI_COMPAT patched chat/completions body: %s",
-                "; ".join(changes),
-            )
+        if not changes:
+            return
+
+        patched_bytes = patched.encode("utf-8")
+        # 用请求所归属模块（httpx / httpx2）的 ByteStream，避免跨包时
+        # transport 里的 isinstance(stream, Sync/AsyncByteStream) 断言失败。
+        pkg = __import__(type(request).__module__.split(".", 1)[0])
+        request._content = patched_bytes  # type: ignore[attr-defined]
+        request.stream = pkg.ByteStream(patched_bytes)
+        request.headers["Content-Length"] = str(len(patched_bytes))
+
+        _trace_logger.info(
+            "GEMINI_COMPAT patched chat/completions body: %s",
+            "; ".join(changes),
+        )
 
     async def _on_request(request: "httpx.Request") -> None:
         # 先发 patch（在打日志之前，这样日志能看到 patch 后的真实 payload）
