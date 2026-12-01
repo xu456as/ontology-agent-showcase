@@ -44,7 +44,15 @@ def _install_httpx_trace_hook() -> None:
 
     import httpx
 
-    _orig_init = httpx.AsyncClient.__init__
+    # 这个环境的 openai SDK 绑定的是 httpx2（openai/_base_client.py:37
+    # `import httpx2`，DefaultHttpxClient / DefaultAsyncHttpxClient 都是 httpx2 的类）。
+    # httpx2 与 httpx 是两个独立模块，除非显式调用 httpx2.alias_httpx()，
+    # 否则两边的 Client 不是同一个类，需要分别 hook。
+    try:
+        import httpx2  # type: ignore[import-not-found]
+    except ImportError:
+        httpx2 = None  # type: ignore[assignment]
+
     _trace_logger = logging.getLogger("httpx.trace")
     _trace_logger.setLevel(logging.DEBUG)
     # Ensure at least one handler is attached so debug output isn't lost.
@@ -79,15 +87,20 @@ def _install_httpx_trace_hook() -> None:
         return "chat/completions" in u
 
     def _patch_gemini_tool_compat(body_str: str) -> tuple[str, list[str]]:
-        """修补 Gemini OpenAI 兼容层在 tool-calling 上的两个已知坑。
+        """修补 Gemini OpenAI 兼容层在 tool-calling 上的三个已知坑。
 
         Bug ①：assistant 消息带 tool_calls 且 content=None 时，Gemini 400
                `Expected string or list of content parts, got: null`
         Bug ②：tool_calls[].id 为空字符串，且回传的 tool 消息对应
                tool_call_id 也为空时，Gemini 400
                `function_response.name: Name cannot be empty`
+        Bug ③：tool 消息的 content 是裸字符串（如 get_schema 返回的
+               "TABLE xxx (...)\nTABLE yyy (...)"）时 Gemini 400——兼容层把
+               content 直接映射为 functionResponse.response，而该字段在
+               Gemini 原生协议里必须是 JSON object（Struct）。
 
-        两者都只影响 Gemini 兼容端点，对标准 OpenAI / DeepSeek 等无副作用。
+        私有部署的 Gemini 模型名不一定含 "gemini"，无法靠名字/URL 识别，
+        因此三个补丁统一对所有 chat/completions 请求生效。
         返回 (patch 后 body, 变更摘要列表)。
         """
         try:
@@ -142,6 +155,25 @@ def _install_httpx_trace_hook() -> None:
                         )
                     except StopIteration:
                         pass
+
+        # --- Bug ③：tool 消息 content 必须是 JSON object，不能是裸字符串 ---
+        for msg in messages:
+            if not (isinstance(msg, dict) and msg.get("role") == "tool"):
+                continue
+            content = msg.get("content")
+            if not isinstance(content, str):
+                continue
+            try:
+                parsed = json.loads(content)
+                parsed_ok = True
+            except (json.JSONDecodeError, TypeError):
+                parsed_ok = False
+            if parsed_ok and isinstance(parsed, dict):
+                # 已经是 JSON object（如 run_sql 的 {"row_count": ...}）
+                continue
+            wrapped = {"result": parsed if parsed_ok else content}
+            msg["content"] = json.dumps(wrapped, ensure_ascii=False)
+            changes.append("tool.content raw/non-object -> {'result': ...}")
 
         if not changes:
             return body_str, []
@@ -237,23 +269,46 @@ def _install_httpx_trace_hook() -> None:
             _body_text(body_text),
         )
 
-    def _patched_init(self: "httpx.AsyncClient", *args, **kwargs) -> None:
-        existing = kwargs.get("event_hooks") or {}
-        # Merge with existing hooks (openjiuwen may already inject a request hook).
-        merged: dict[str, list] = {
-            "request": list(existing.get("request", []) or []) + [_on_request],
-            "response": list(existing.get("response", []) or []) + [_on_response],
-        }
-        kwargs["event_hooks"] = merged
-        _orig_init(self, *args, **kwargs)
+    def _make_patched_async_init(orig_init):
+        """基于各自的原始 __init__ 生成异步 hook 注入器。
 
-    httpx.AsyncClient.__init__ = _patched_init  # type: ignore[assignment]
+        httpx.AsyncClient 与 httpx2.AsyncClient 是不同模块里的类，不能共用
+        同一个 orig_init，否则会用一方的实现去初始化另一方的实例。
+        """
+
+        def _patched_init(self, *args, **kwargs) -> None:
+            existing = kwargs.get("event_hooks") or {}
+            # Merge with existing hooks (openjiuwen may already inject a request hook).
+            merged: dict[str, list] = {
+                "request": list(existing.get("request", []) or []) + [_on_request],
+                "response": list(existing.get("response", []) or []) + [_on_response],
+            }
+            kwargs["event_hooks"] = merged
+            orig_init(self, *args, **kwargs)
+
+        return _patched_init
+
+    httpx.AsyncClient.__init__ = _make_patched_async_init(  # type: ignore[assignment]
+        httpx.AsyncClient.__init__
+    )
     _trace_logger.info("HTTP trace hook installed on httpx.AsyncClient")
 
-    # -------- synchronous httpx.Client (同步 OpenAI SDK / _learn_terminology) ----
-    # graph_store._learn_terminology() 用 from openai import OpenAI 同步客户端，
-    # 底层是 httpx.Client（openai/_base_client.py:1001 SyncAPIClient[httpx.Client]）。
-    # 上面的 AsyncClient hook 覆盖不到这条路径，这里单独把 Client 也 hook 上。
+    # openai SDK 不传 http_client 时默认用 httpx2.AsyncClient
+    # （openai/_base_client.py:1595/1606 DefaultAsyncHttpxClient = httpx2.AsyncClient），
+    # 与 httpx.AsyncClient 是两个不同的类，不 hook 这条异步链路会漏日志。
+    if httpx2 is not None and httpx2.AsyncClient is not httpx.AsyncClient:
+        httpx2.AsyncClient.__init__ = _make_patched_async_init(  # type: ignore[assignment]
+            httpx2.AsyncClient.__init__
+        )
+        _trace_logger.info("HTTP trace hook installed on httpx2.AsyncClient")
+
+    # -------- synchronous clients (同步 OpenAI SDK / _learn_terminology) --------
+    # graph_store._learn_terminology() 用 from openai import OpenAI 且不传
+    # http_client，SDK 会自己 new 一个默认 client。这个环境的 openai SDK 绑定的是
+    # httpx2（openai/_base_client.py:37 `import httpx2`，
+    # DefaultHttpxClient = httpx2.Client）；而 jiuwen 走 AsyncOpenAI 时注入的是
+    # plain httpx.AsyncClient。两个包里的 Client 是不同的类，必须分别 hook，
+    # 否则同步链路（httpx2.Client）会完全没有日志。
     try:
         _orig_client_init = httpx.Client.__init__
     except AttributeError:
@@ -338,17 +393,38 @@ def _install_httpx_trace_hook() -> None:
                 _body_text(body_text),
             )
 
-        def _patched_client_init(self: "httpx.Client", *args, **kwargs) -> None:
-            existing = kwargs.get("event_hooks") or {}
-            merged: dict[str, list] = {
-                "request": list(existing.get("request", []) or []) + [_on_request_sync],
-                "response": list(existing.get("response", []) or []) + [_on_response_sync],
-            }
-            kwargs["event_hooks"] = merged
-            _orig_client_init(self, *args, **kwargs)
+        def _make_patched_sync_init(orig_init):
+            """基于各自的原始 __init__ 生成 hook 注入器。
 
-        httpx.Client.__init__ = _patched_client_init  # type: ignore[assignment]
+            httpx.Client 与 httpx2.Client 是不同模块里的类，不能共用同一个
+            orig_init，否则会用一方的实现去初始化另一方的实例。
+            """
+
+            def _patched_init(self, *args, **kwargs) -> None:
+                existing = kwargs.get("event_hooks") or {}
+                merged: dict[str, list] = {
+                    "request": list(existing.get("request", []) or [])
+                    + [_on_request_sync],
+                    "response": list(existing.get("response", []) or [])
+                    + [_on_response_sync],
+                }
+                kwargs["event_hooks"] = merged
+                orig_init(self, *args, **kwargs)
+
+            return _patched_init
+
+        httpx.Client.__init__ = _make_patched_sync_init(  # type: ignore[assignment]
+            httpx.Client.__init__
+        )
         _trace_logger.info("HTTP trace hook installed on httpx.Client (sync)")
+
+        # openai SDK 默认客户端用的是 httpx2.Client（不传 http_client 时），
+        # 必须单独 hook 才能覆盖 _learn_terminology 这条同步链路。
+        if httpx2 is not None and httpx2.Client is not httpx.Client:
+            httpx2.Client.__init__ = _make_patched_sync_init(  # type: ignore[assignment]
+                httpx2.Client.__init__
+            )
+            _trace_logger.info("HTTP trace hook installed on httpx2.Client (sync)")
 
 
 _install_httpx_trace_hook()

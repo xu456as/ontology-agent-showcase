@@ -12,6 +12,7 @@ __pycache__/
 # --- virtualenv ---
 .venv/
 venv/
+debug/
 
 # --- runtime data ---
 # mock database (regenerate with: python -m db.init_db) and the agent's
