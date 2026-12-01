@@ -157,6 +157,104 @@ def _install_httpx_trace_hook() -> None:
     httpx.AsyncClient.__init__ = _patched_init  # type: ignore[assignment]
     _trace_logger.info("HTTP trace hook installed on httpx.AsyncClient")
 
+    # -------- synchronous httpx.Client (同步 OpenAI SDK / _learn_terminology) ----
+    # graph_store._learn_terminology() 用 from openai import OpenAI 同步客户端，
+    # 底层是 httpx.Client（openai/_base_client.py:1001 SyncAPIClient[httpx.Client]）。
+    # 上面的 AsyncClient hook 覆盖不到这条路径，这里单独把 Client 也 hook 上。
+    try:
+        _orig_client_init = httpx.Client.__init__
+    except AttributeError:
+        _orig_client_init = None  # httpx.Client may not be importable in some envs
+
+    if _orig_client_init is not None:
+
+        def _on_request_sync(request: "httpx.Request") -> None:
+            request._trace_start = time.monotonic()  # type: ignore[attr-defined]
+            _trace_logger.debug(
+                "\n>>> HTTP REQUEST (sync) >>>\n"
+                "method=%s url=%s\n"
+                "headers=%s\n"
+                "body=%s\n"
+                "<<<<<<<<<<<<<<<<<<<<",
+                request.method,
+                str(request.url),
+                json.dumps(
+                    _sanitize_headers(dict(request.headers)), ensure_ascii=False
+                ),
+                _truncate(
+                    request.content.decode("utf-8", errors="replace")
+                    if request.content
+                    else ""
+                ),
+            )
+
+        def _wrap_stream_logging_sync(response: "httpx.Response") -> None:
+            """包装 iter_bytes：同步 SSE 流的每个 chunk 流经时打印，不抢消费。
+
+            同步 OpenAI SDK 经 response.iter_bytes() 消费 SSE
+            （openai/_streaming.py），包装这一处同步覆盖同步流式路径。
+            """
+            orig_iter_bytes = response.iter_bytes
+
+            def _logging_iter_bytes():
+                chunk_no = 0
+                for chunk in orig_iter_bytes():
+                    chunk_no += 1
+                    _trace_logger.debug(
+                        "\n<<< HTTP STREAM CHUNK (sync) #%d <<<\n%s\n"
+                        ">>>>>>>>>>>>>>>>>>>>",
+                        chunk_no,
+                        _truncate(chunk.decode("utf-8", errors="replace")),
+                    )
+                    yield chunk
+
+            response.iter_bytes = _logging_iter_bytes  # type: ignore[method-assign]
+
+        def _on_response_sync(response: "httpx.Response") -> None:
+            start = getattr(response.request, "_trace_start", None) or time.monotonic()
+            elapsed_ms = (time.monotonic() - start) * 1000
+            is_stream = (
+                "text/event-stream"
+                in str(response.headers.get("content-type", "")).lower()
+                or response.headers.get("transfer-encoding", "").lower() == "chunked"
+            )
+            body_text = ""
+            if is_stream:
+                _wrap_stream_logging_sync(response)
+                body_text = "<streaming (sync) — SSE chunks 逐条打印如下>"
+            else:
+                try:
+                    response.read()  # 同步拉取 body，类似 async 版的 aread()
+                    body_text = response.content.decode("utf-8", errors="replace")
+                except Exception:
+                    body_text = "<binary or undecodable>"
+            _trace_logger.debug(
+                "\n<<< HTTP RESPONSE (sync) <<<\n"
+                "status=%s reason=%s elapsed_ms=%.1f\n"
+                "headers=%s\n"
+                "body=%s\n"
+                ">>>>>>>>>>>>>>>>>>>>",
+                response.status_code,
+                response.reason_phrase,
+                elapsed_ms,
+                json.dumps(
+                    _sanitize_headers(dict(response.headers)), ensure_ascii=False
+                ),
+                _truncate(body_text),
+            )
+
+        def _patched_client_init(self: "httpx.Client", *args, **kwargs) -> None:
+            existing = kwargs.get("event_hooks") or {}
+            merged: dict[str, list] = {
+                "request": list(existing.get("request", []) or []) + [_on_request_sync],
+                "response": list(existing.get("response", []) or []) + [_on_response_sync],
+            }
+            kwargs["event_hooks"] = merged
+            _orig_client_init(self, *args, **kwargs)
+
+        httpx.Client.__init__ = _patched_client_init  # type: ignore[assignment]
+        _trace_logger.info("HTTP trace hook installed on httpx.Client (sync)")
+
 
 _install_httpx_trace_hook()
 
