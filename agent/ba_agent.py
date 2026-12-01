@@ -56,8 +56,6 @@ def _install_httpx_trace_hook() -> None:
         _trace_logger.addHandler(_handler)
     _trace_logger.propagate = False
 
-    _MAX_BODY_LOG = 2000  # truncate body logs to this many chars
-
     def _sanitize_headers(headers: dict) -> dict:
         out = {}
         for k, v in headers.items():
@@ -68,15 +66,110 @@ def _install_httpx_trace_hook() -> None:
                 out[k] = v if isinstance(v, str) else str(v)[:120]
         return out
 
-    def _truncate(body: Any) -> str:
+    def _body_text(body: Any) -> str:
+        # HTTP_DEBUG=1 下输出完整 body（不做截断）——排查节点对特定内容返回
+        # 400 Bad Request 时需要看到全量请求/响应，截断会丢掉关键证据。
         if body is None:
             return ""
-        text = body if isinstance(body, str) else str(body)
-        if len(text) <= _MAX_BODY_LOG:
-            return text
-        return text[:_MAX_BODY_LOG] + f"\n... (truncated, total {len(text)} chars)"
+        return body if isinstance(body, str) else str(body)
+
+    def _is_chat_completions(url: Any) -> bool:
+        """只对 chat/completions 请求做 patch；其他 endpoint 原样放行。"""
+        u = str(url).lower()
+        return "chat/completions" in u
+
+    def _patch_gemini_tool_compat(body_str: str) -> tuple[str, list[str]]:
+        """修补 Gemini OpenAI 兼容层在 tool-calling 上的两个已知坑。
+
+        Bug ①：assistant 消息带 tool_calls 且 content=None 时，Gemini 400
+               `Expected string or list of content parts, got: null`
+        Bug ②：tool_calls[].id 为空字符串，且回传的 tool 消息对应
+               tool_call_id 也为空时，Gemini 400
+               `function_response.name: Name cannot be empty`
+
+        两者都只影响 Gemini 兼容端点，对标准 OpenAI / DeepSeek 等无副作用。
+        返回 (patch 后 body, 变更摘要列表)。
+        """
+        try:
+            payload = json.loads(body_str)
+        except (json.JSONDecodeError, TypeError):
+            return body_str, []
+
+        messages = payload.get("messages")
+        if not isinstance(messages, list):
+            return body_str, []
+
+        changes: list[str] = []
+
+        # --- Bug ①：把 tool-calling 的 assistant 消息 content=None 改为 "" ---
+        for msg in messages:
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                tool_calls = msg.get("tool_calls")
+                if tool_calls and msg.get("content") is None:
+                    msg["content"] = ""
+                    changes.append("assistant.content null -> '' (tool_calls present)")
+
+        # --- Bug ②：把 tool_calls[].id 为空的补上占位，并同步对应 tool 消息 ---
+        empty_id_map: dict[int, str] = {}  # tool_calls 的 index -> 占位 id
+        for msg in messages:
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                tool_calls = msg.get("tool_calls") or []
+                if isinstance(tool_calls, list):
+                    for i, tc in enumerate(tool_calls):
+                        if isinstance(tc, dict) and not tc.get("id"):
+                            placeholder = f"call_patched_{i}"
+                            tc["id"] = placeholder
+                            empty_id_map[i] = placeholder
+                            changes.append(
+                                f"tool_call[{i}].id '' -> '{placeholder}'"
+                            )
+
+        if empty_id_map:
+            # tool_call 顺序就是 tool 消息回传时要匹配的顺序。openjiuwen 严格
+            # 按 ReAct step 顺序：一个 assistant(tool_calls=N) 之后紧跟 N 个
+            # tool 消息，它们的 tool_call_id 分别对应 tool_calls[0..N-1].id。
+            patch_iter = iter(empty_id_map.values())
+            for msg in messages:
+                if (
+                    isinstance(msg, dict)
+                    and msg.get("role") == "tool"
+                    and not msg.get("tool_call_id")
+                ):
+                    try:
+                        msg["tool_call_id"] = next(patch_iter)
+                        changes.append(
+                            f"tool.tool_call_id '' -> '{msg['tool_call_id']}'"
+                        )
+                    except StopIteration:
+                        pass
+
+        if not changes:
+            return body_str, []
+        return json.dumps(payload, ensure_ascii=False), changes
+
+    def _maybe_patch_request_body(request: "httpx.Request") -> None:
+        """同步改写 request.content——仅对 chat/completions 请求生效。
+
+        httpx.Request.content 在较新版本里是可写属性；这里用最保守的
+        `request._content =` 直接赋值底层 bytes，避免版本差异。
+        """
+        if not _is_chat_completions(request.url):
+            return
+        raw = request.content
+        if not raw:
+            return
+        body_str = raw.decode("utf-8", errors="replace")
+        patched, changes = _patch_gemini_tool_compat(body_str)
+        if changes:
+            request._content = patched.encode("utf-8")  # type: ignore[attr-defined]
+            _trace_logger.info(
+                "GEMINI_COMPAT patched chat/completions body: %s",
+                "; ".join(changes),
+            )
 
     async def _on_request(request: "httpx.Request") -> None:
+        # 先发 patch（在打日志之前，这样日志能看到 patch 后的真实 payload）
+        _maybe_patch_request_body(request)
         request._trace_start = time.monotonic()  # type: ignore[attr-defined]
         _trace_logger.debug(
             "\n>>> HTTP REQUEST >>>\n"
@@ -87,7 +180,7 @@ def _install_httpx_trace_hook() -> None:
             request.method,
             str(request.url),
             json.dumps(_sanitize_headers(dict(request.headers)), ensure_ascii=False),
-            _truncate(request.content.decode("utf-8", errors="replace") if request.content else ""),
+            _body_text(request.content.decode("utf-8", errors="replace") if request.content else ""),
         )
 
     def _wrap_stream_logging(response: "httpx.Response") -> None:
@@ -106,7 +199,7 @@ def _install_httpx_trace_hook() -> None:
                 _trace_logger.debug(
                     "\n<<< HTTP STREAM CHUNK #%d <<<\n%s\n>>>>>>>>>>>>>>>>>>>>",
                     chunk_no,
-                    _truncate(chunk.decode("utf-8", errors="replace")),
+                    _body_text(chunk.decode("utf-8", errors="replace")),
                 )
                 yield chunk
 
@@ -141,7 +234,7 @@ def _install_httpx_trace_hook() -> None:
             response.reason_phrase,
             elapsed_ms,
             json.dumps(_sanitize_headers(dict(response.headers)), ensure_ascii=False),
-            _truncate(body_text),
+            _body_text(body_text),
         )
 
     def _patched_init(self: "httpx.AsyncClient", *args, **kwargs) -> None:
@@ -169,6 +262,8 @@ def _install_httpx_trace_hook() -> None:
     if _orig_client_init is not None:
 
         def _on_request_sync(request: "httpx.Request") -> None:
+            # 同步 httpx.Client（_learn_terminology 用的同步 OpenAI SDK）也同样 patch
+            _maybe_patch_request_body(request)
             request._trace_start = time.monotonic()  # type: ignore[attr-defined]
             _trace_logger.debug(
                 "\n>>> HTTP REQUEST (sync) >>>\n"
@@ -181,7 +276,7 @@ def _install_httpx_trace_hook() -> None:
                 json.dumps(
                     _sanitize_headers(dict(request.headers)), ensure_ascii=False
                 ),
-                _truncate(
+                _body_text(
                     request.content.decode("utf-8", errors="replace")
                     if request.content
                     else ""
@@ -204,7 +299,7 @@ def _install_httpx_trace_hook() -> None:
                         "\n<<< HTTP STREAM CHUNK (sync) #%d <<<\n%s\n"
                         ">>>>>>>>>>>>>>>>>>>>",
                         chunk_no,
-                        _truncate(chunk.decode("utf-8", errors="replace")),
+                        _body_text(chunk.decode("utf-8", errors="replace")),
                     )
                     yield chunk
 
@@ -240,7 +335,7 @@ def _install_httpx_trace_hook() -> None:
                 json.dumps(
                     _sanitize_headers(dict(response.headers)), ensure_ascii=False
                 ),
-                _truncate(body_text),
+                _body_text(body_text),
             )
 
         def _patched_client_init(self: "httpx.Client", *args, **kwargs) -> None:
