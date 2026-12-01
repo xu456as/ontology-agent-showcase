@@ -94,10 +94,9 @@ def _install_httpx_trace_hook() -> None:
         Bug ②：tool_calls[].id 为空字符串，且回传的 tool 消息对应
                tool_call_id 也为空时，Gemini 400
                `function_response.name: Name cannot be empty`
-        Bug ③：tool 消息的 content 是裸字符串（如 get_schema 返回的
-               "TABLE xxx (...)\nTABLE yyy (...)"）时 Gemini 400——兼容层把
-               content 直接映射为 functionResponse.response，而该字段在
-               Gemini 原生协议里必须是 JSON object（Struct）。
+        Bug ③：端点不接受 role="tool"，只认把工具结果塞进 user 文本的形式
+               `"[Tool Response for <name>]:\n<content>"`（私有 Gemini 网关
+               常见限制）。此时把每条 tool 消息改写成 user 消息。
 
         私有部署的 Gemini 模型名不一定含 "gemini"，无法靠名字/URL 识别，
         因此三个补丁统一对所有 chat/completions 请求生效。
@@ -156,24 +155,43 @@ def _install_httpx_trace_hook() -> None:
                     except StopIteration:
                         pass
 
-        # --- Bug ③：tool 消息 content 必须是 JSON object，不能是裸字符串 ---
+        # --- Bug ③：端点不支持 role="tool"，把工具结果改写成 user 文本 ---
+        # 目标形态（私有 Gemini 网关只认这种）：
+        #   {"role": "user", "content": "[Tool Response for get_schema]:\nTABLE ..."}
+        # 先从 assistant.tool_calls 建 id -> 函数名 映射，再逐条替换 tool 消息。
+        id_to_name: dict[str, str] = {}
         for msg in messages:
+            if not (isinstance(msg, dict) and msg.get("role") == "assistant"):
+                continue
+            for tc in msg.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function")
+                name = fn.get("name") if isinstance(fn, dict) else None
+                if name:
+                    id_to_name[str(tc.get("id") or "")] = str(name)
+
+        rewritten = 0
+        for i, msg in enumerate(messages):
             if not (isinstance(msg, dict) and msg.get("role") == "tool"):
                 continue
+            name = id_to_name.get(
+                str(msg.get("tool_call_id") or ""), "unknown_tool"
+            )
             content = msg.get("content")
             if not isinstance(content, str):
-                continue
-            try:
-                parsed = json.loads(content)
-                parsed_ok = True
-            except (json.JSONDecodeError, TypeError):
-                parsed_ok = False
-            if parsed_ok and isinstance(parsed, dict):
-                # 已经是 JSON object（如 run_sql 的 {"row_count": ...}）
-                continue
-            wrapped = {"result": parsed if parsed_ok else content}
-            msg["content"] = json.dumps(wrapped, ensure_ascii=False)
-            changes.append("tool.content raw/non-object -> {'result': ...}")
+                content = json.dumps(content, ensure_ascii=False)
+            messages[i] = {
+                "role": "user",
+                "content": f"[Tool Response for {name}]:\n{content}",
+            }
+            rewritten += 1
+
+        if rewritten:
+            changes.append(
+                f"{rewritten} tool message(s) -> user text "
+                "'[Tool Response for <name>]: ...'"
+            )
 
         if not changes:
             return body_str, []
