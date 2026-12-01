@@ -38,9 +38,14 @@ load_dotenv(
 # 设 HTTP_DEBUG=1 启用；不需要时删掉即可。
 # ---------------------------------------------------------------------------
 def _install_httpx_trace_hook() -> None:
-    """Wrap httpx.AsyncClient.__init__ to inject request/response event hooks."""
-    if os.environ.get("HTTP_DEBUG", "").lower() not in ("1", "true", "yes", "on"):
-        return
+    """给 httpx 的 Client/AsyncClient 注入 request/response 钩子。
+
+    - 无条件安装：OpenAI API 的 60s 请求超时、Gemini tool 兼容改写都必须
+      一直生效，不能依赖 HTTP_DEBUG；
+    - 只有 HTTP_DEBUG=1 时才输出完整请求/响应日志（否则 logger 级别提到
+      WARNING，所有 debug/info 记录自动静默）。
+    """
+    _debug = os.environ.get("HTTP_DEBUG", "").lower() in ("1", "true", "yes", "on")
 
     import httpx
 
@@ -54,7 +59,9 @@ def _install_httpx_trace_hook() -> None:
         httpx2 = None  # type: ignore[assignment]
 
     _trace_logger = logging.getLogger("httpx.trace")
-    _trace_logger.setLevel(logging.DEBUG)
+    # 非 debug 模式把级别提到 WARNING：钩子照常执行（超时/兼容 patch 必须生效），
+    # 但所有 debug/info 日志自动静默。
+    _trace_logger.setLevel(logging.DEBUG if _debug else logging.WARNING)
     # Ensure at least one handler is attached so debug output isn't lost.
     if not _trace_logger.handlers:
         _handler = logging.StreamHandler()
@@ -85,6 +92,30 @@ def _install_httpx_trace_hook() -> None:
         """只对 chat/completions 请求做 patch；其他 endpoint 原样放行。"""
         u = str(url).lower()
         return "chat/completions" in u
+
+    _OPENAI_TIMEOUT_SECONDS = 60.0
+
+    def _is_openai_api(url: Any) -> bool:
+        """OpenAI API 调用：chat/completions 与 embeddings。"""
+        u = str(url).lower()
+        return "chat/completions" in u or "embeddings" in u
+
+    def _apply_timeout(request: "httpx.Request") -> None:
+        """把 OpenAI API 请求的超时统一改成 1 分钟。
+
+        httpx 在 send() 里会先按 client 级 timeout 填好
+        request.extensions["timeout"]（{connect,read,write,pool} 字典），
+        事件钩子在其后执行，直接覆盖即可；httpcore 读的就是这个字典，
+        因此无论上层 SDK / jiuwen 传了多大的 timeout，都会被这里压到 60s。
+        """
+        if not _is_openai_api(request.url):
+            return
+        request.extensions["timeout"] = {
+            "connect": _OPENAI_TIMEOUT_SECONDS,
+            "read": _OPENAI_TIMEOUT_SECONDS,
+            "write": _OPENAI_TIMEOUT_SECONDS,
+            "pool": _OPENAI_TIMEOUT_SECONDS,
+        }
 
     def _patch_gemini_tool_compat(body_str: str) -> tuple[str, list[str]]:
         """修补 Gemini OpenAI 兼容层在 tool-calling 上的三个已知坑。
@@ -232,6 +263,7 @@ def _install_httpx_trace_hook() -> None:
     async def _on_request(request: "httpx.Request") -> None:
         # 先发 patch（在打日志之前，这样日志能看到 patch 后的真实 payload）
         _maybe_patch_request_body(request)
+        _apply_timeout(request)
         request._trace_start = time.monotonic()  # type: ignore[attr-defined]
         _trace_logger.debug(
             "\n>>> HTTP REQUEST >>>\n"
@@ -349,6 +381,7 @@ def _install_httpx_trace_hook() -> None:
         def _on_request_sync(request: "httpx.Request") -> None:
             # 同步 httpx.Client（_learn_terminology 用的同步 OpenAI SDK）也同样 patch
             _maybe_patch_request_body(request)
+            _apply_timeout(request)
             request._trace_start = time.monotonic()  # type: ignore[attr-defined]
             _trace_logger.debug(
                 "\n>>> HTTP REQUEST (sync) >>>\n"
