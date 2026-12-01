@@ -47,6 +47,18 @@ def _install_httpx_trace_hook() -> None:
     """
     _debug = os.environ.get("HTTP_DEBUG", "").lower() in ("1", "true", "yes", "on")
 
+    # 私有 OpenAI 兼容端点常用自签证书。openai SDK 默认 http_client 的
+    # verify=True，握手阶段就会证书校验失败（表现为 APIConnectionError，
+    # 且 5s connect 超时内就报错，和 60s 请求超时无关）。
+    # 设 OPENAI_SSL_VERIFY=false 可对所有 httpx 客户端关闭证书校验；
+    # 不设置时保持原样。
+    _insecure = os.environ.get("OPENAI_SSL_VERIFY", "").lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
     import httpx
 
     # 这个环境的 openai SDK 绑定的是 httpx2（openai/_base_client.py:37
@@ -70,6 +82,48 @@ def _install_httpx_trace_hook() -> None:
         ))
         _trace_logger.addHandler(_handler)
     _trace_logger.propagate = False
+
+    if _insecure:
+        _trace_logger.warning(
+            "OPENAI_SSL_VERIFY=false: 已对 httpx/httpx2 客户端关闭 TLS 证书校验"
+        )
+
+    # 未关闭校验时，可选加载自签 CA：OPENAI_SSL_CA_CERT 既可以是证书文件路径，
+    # 也可以直接是 PEM 内容（容器里通过环境变量传证书时用后者）。
+    _ca_context: Any = None
+    _ca_cert = os.environ.get("OPENAI_SSL_CA_CERT", "").strip()
+    _ca_is_pem = "BEGIN CERTIFICATE" in _ca_cert
+    if _ca_cert and not _insecure:
+        import ssl as _ssl
+
+        _ctx = _ssl.create_default_context()  # 保留系统 CA，额外信任自签证书
+        try:
+            if _ca_is_pem:
+                _ctx.load_verify_locations(cadata=_ca_cert)
+            else:
+                _ctx.load_verify_locations(cafile=_ca_cert)
+            _ca_context = _ctx
+            _trace_logger.warning(
+                "OPENAI_SSL_CA_CERT: 已加载自签 CA（%s）",
+                "<inline PEM>" if _ca_is_pem else _ca_cert,
+            )
+        except (OSError, _ssl.SSLError) as exc:
+            _trace_logger.warning(
+                "OPENAI_SSL_CA_CERT 加载失败，回退系统 CA：%s", exc
+            )
+
+    def _apply_verify(kwargs: dict) -> None:
+        """决定 httpx 客户端的 verify 参数。
+
+        优先级：调用方显式 verify=False > OPENAI_SSL_VERIFY=false >
+        自签 CA（OPENAI_SSL_CA_CERT）> 系统默认。
+        """
+        if kwargs.get("verify") is False:
+            return
+        if _insecure:
+            kwargs["verify"] = False
+        elif _ca_context is not None:
+            kwargs["verify"] = _ca_context
 
     def _sanitize_headers(headers: dict) -> dict:
         out = {}
@@ -346,6 +400,7 @@ def _install_httpx_trace_hook() -> None:
                 "response": list(existing.get("response", []) or []) + [_on_response],
             }
             kwargs["event_hooks"] = merged
+            _apply_verify(kwargs)
             orig_init(self, *args, **kwargs)
 
         return _patched_init
@@ -472,6 +527,7 @@ def _install_httpx_trace_hook() -> None:
                     + [_on_response_sync],
                 }
                 kwargs["event_hooks"] = merged
+                _apply_verify(kwargs)
                 orig_init(self, *args, **kwargs)
 
             return _patched_init
